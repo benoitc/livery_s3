@@ -14,7 +14,7 @@ ct:
 ## The exit code of the suite is kept so a failure fails the target, after the
 ## store has been torn down either way.
 test: garage-up
-	@rc=0; LIVERY_S3_BACKEND=garage rebar3 ct --suite test/livery_s3_garage_SUITE || rc=$$?; \
+	@rc=0; LIVERY_S3_BACKEND=garage rebar3 ct --suite test/livery_s3_integration_SUITE || rc=$$?; \
 	$(MAKE) garage-down; exit $$rc
 
 ## Same suite against RustFS, which implements features Garage lacks (tagging,
@@ -26,7 +26,7 @@ test-rustfs: rustfs-up
 	 LIVERY_S3_ACCESS_KEY=rustfsadmin \
 	 LIVERY_S3_SECRET_KEY=rustfsadmin \
 	 LIVERY_S3_PUBLIC_BUCKET=livery-s3-public \
-	 rebar3 ct --suite test/livery_s3_garage_SUITE || rc=$$?; \
+	 rebar3 ct --suite test/livery_s3_integration_SUITE || rc=$$?; \
 	$(MAKE) rustfs-down; exit $$rc
 
 ## Both integration targets, one after the other.

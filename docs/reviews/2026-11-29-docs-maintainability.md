@@ -4,6 +4,49 @@ Review of `main` at b262216 (after 0.3.4, with #9 and #10 merged), made
 on 2026-11-29 before 0.3.5. It is the first review of livery_s3; the next
 one updates this file. Nothing in `src/` or `test/` was changed.
 
+## Fixed in 0.3.5
+
+The maintainer asked for every finding to be fixed before the release. The
+sections below are the review as it was made; this section says what
+changed, so the next review starts from here.
+
+- Finding 1: the `new/1` doc, `docs/features.md`, `AGENTS.md` and the
+  `livery_s3_redirect` doc give the real order, and say that a custom
+  `stack` replaces the redirect layer and how to add it back.
+  `stack_order_test` pins the order.
+- Finding 2: `AGENTS.md` is corrected and now points to `CONTRIBUTING.md`
+  (new) for the code and test maps instead of keeping its own.
+- Finding 3: `docs/how-it-works.md` (new).
+- Finding 4: every module is in a sidebar group; `livery_s3_credentials` and
+  `livery_s3_checksum` are in "Public API".
+- Finding 5: the open `TODO.md` items are in `docs/features.md` "Not in
+  scope (yet)"; `TODO.md` is removed.
+- Finding 6: request construction moved to `livery_s3_request` (360 lines,
+  22 exported) and response decoding to `livery_s3_response` (439 lines,
+  22 exported). `livery_s3` went from 1,652 lines and 128 functions to
+  1,025 lines and 65 functions; its 48 exports are unchanged.
+- Smaller points: the suite is now `livery_s3_integration_SUITE`, with a
+  module doc for both stores; the `livery_s3_sigv4` wording is fixed;
+  `docs/features.md` points to `new/1` for the options; the README ends with
+  "Where to go next"; `livery_s3_docs_tests` (new) checks that every Erlang
+  block in the docs parses and calls exported functions.
+
+How the questions in section 13 were settled:
+
+1. Request construction and response decoding left the facade (finding 6).
+2. A custom `stack` still replaces redirects; that is now documented, so you
+   keep full control of the stack.
+3. `TODO.md` folded into `docs/features.md` and removed.
+4. The suite is renamed `livery_s3_integration_SUITE`.
+5. `livery_s3_credentials` and `livery_s3_checksum` joined "Public API".
+6. PR #3 closed as superseded by 3d2b07a.
+7. The doc code blocks are checked, at parse and export level; they are not
+   run, since they need a live store.
+
+Not changed: `livery_s3_sigv4:presigned_url/8` keeps its eight parameters
+(section 10). It is exported, and changing its signature in a patch release
+could break a caller.
+
 ## What it found
 
 livery_s3 is in good shape for a user. The README orients you, and

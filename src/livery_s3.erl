@@ -98,7 +98,6 @@ as `{error, {s3, Code, Message, #{status => S, request_id => RId}}}`.
     {pos_integer(), binary()}
     | {pos_integer(), binary(), #{livery_s3_checksum:algorithm() => binary()}}.
 
--define(XML_DECL, <<"<?xml version=\"1.0\" encoding=\"UTF-8\"?>">>).
 %% S3-tuned retry defaults: transient server statuses + throttling, idempotent
 %% ops only (livery_client_retry never replays streamed bodies or POST).
 -define(DEFAULT_RETRY, #{max => 3, backoff => {200, 2.0}, statuses => [429, 500, 502, 503, 504]}).
@@ -132,7 +131,8 @@ Build a client. Options:
 Both are AWS features; other stores ignore the headers.
 
 Resilience (built on `livery_client` layers, outermost to innermost
-`[concurrency, circuit_breaker, retry, balance, signing]`):
+`[concurrency, circuit_breaker, redirect, retry, balance, signing]`; only
+redirect, retry and signing are on by default):
 
 * `retry` - `true` (default), `false`, or an options map merged over the S3
   defaults `#{max => 3, backoff => {200, 2.0}, statuses => [429,500,502,503,504]}`.
@@ -152,9 +152,11 @@ Resilience (built on `livery_client` layers, outermost to innermost
 `circuit_breaker` and `endpoints`/`balance` are ETS-backed and require the
 `livery` application to be started. `retry` and `concurrency` need nothing.
 
-* `stack` - a full `livery_client` layer stack that bypasses the builders above
-  (signing is still appended innermost). The spawn-based `livery_client:timeout/1`
-  layer is incompatible with streamed downloads, so it is never added by default.
+* `stack` - a full `livery_client` layer stack that replaces every layer above,
+  region redirects included: add `{livery_s3_redirect, #{max => 1}}` to your
+  stack to keep following them. Signing is still appended innermost. The
+  spawn-based `livery_client:timeout/1` layer is incompatible with streamed
+  downloads, so it is never added by default.
 * `adapter`, `adapter_opts` - forwarded to `livery_client:new/1`.
 """.
 -spec new(map()) -> client().
@@ -189,7 +191,10 @@ account_headers(Opts) ->
             undefined -> [];
             requester -> [{<<"x-amz-request-payer">>, <<"requester">>}]
         end,
-    Payer ++ opt_header(<<"x-amz-expected-bucket-owner">>, expected_bucket_owner, Opts).
+    Payer ++
+        livery_s3_request:opt_pair(
+            <<"x-amz-expected-bucket-owner">>, expected_bucket_owner, Opts
+        ).
 
 %% Static `access_key_id`/`secret_access_key` are shorthand for a {static, ...}
 %% provider; otherwise `credentials` names a provider. One is required.
@@ -303,7 +308,9 @@ presign(#s3_client{config = Cfg, headers = Account}, Method, Bucket, Key, Expire
         {ok, Creds} ->
             Now = livery_s3_sigv4:now_timestamps(),
             Payer = [P || {<<"x-amz-request-payer">>, _} = P <- Account],
-            Extra = version_query(Opts) ++ response_query(Opts) ++ Payer,
+            Extra =
+                livery_s3_request:version_query(Opts) ++ livery_s3_request:response_query(Opts) ++
+                    Payer,
             {ok,
                 livery_s3_sigv4:presigned_url(
                     Cfg, Creds, Method, Bucket, Key, Expires, Extra, Now
@@ -386,19 +393,20 @@ SSE-C object needs the same key on every later read. The result carries `sse`,
 """.
 -spec put_object(client(), bucket(), key(), body(), map()) -> {ok, map()} | {error, reason()}.
 put_object(Client, Bucket, Key, Body, Opts) ->
-    Body1 = to_body(Body),
+    Body1 = livery_s3_request:to_body(Body),
     maybe
-        {ok, Length} ?= length_header(Opts, Body1),
+        {ok, Length} ?= livery_s3_request:length_header(Opts, Body1),
         {ok, Sums} ?= livery_s3_checksum:headers(Opts, Body1),
         {ok, Sse} ?= livery_s3_sse:write_headers(Opts),
         Headers =
-            object_write_headers(Opts) ++ conditional_headers(Opts) ++
-                md5_headers(Opts, Body1) ++ Sums ++ Sse ++ Length,
+            livery_s3_request:object_write_headers(Opts) ++
+                livery_s3_request:conditional_headers(Opts) ++
+                livery_s3_request:md5_headers(Opts, Body1) ++ Sums ++ Sse ++ Length,
         {ok, Resp} ?= request(Client, put, Bucket, Key, [], Headers, Body1, #{}),
         case livery_client:status(Resp) of
-            S when S >= 200, S < 300 -> {ok, write_result(Resp)};
+            S when S >= 200, S < 300 -> {ok, livery_s3_response:write_result(Resp)};
             412 -> {error, precondition_failed};
-            _ -> decode_error(Resp)
+            _ -> livery_s3_response:decode_error(Resp)
         end
     end.
 
@@ -430,17 +438,18 @@ encryption fields.
 -spec get_object(client(), bucket(), key(), map()) -> {ok, map()} | {error, reason()}.
 get_object(Client, Bucket, Key, Opts) ->
     Stream = maps:get(stream, Opts, false),
-    Query = version_query(Opts) ++ response_query(Opts),
+    Query = livery_s3_request:version_query(Opts) ++ livery_s3_request:response_query(Opts),
     maybe
         {ok, Sse} ?= livery_s3_sse:customer_headers(Opts),
         Headers =
-            range_headers(Opts) ++ conditional_headers(Opts) ++ checksum_mode_header(Opts) ++ Sse,
+            livery_s3_request:range_headers(Opts) ++ livery_s3_request:conditional_headers(Opts) ++
+                livery_s3_request:checksum_mode_header(Opts) ++ Sse,
         {ok, Resp} ?= request(Client, get, Bucket, Key, Query, Headers, empty, #{stream => Stream}),
         case livery_client:status(Resp) of
-            S when S =:= 200; S =:= 206 -> {ok, read_result(Resp, Stream)};
+            S when S =:= 200; S =:= 206 -> {ok, livery_s3_response:read_result(Resp, Stream)};
             304 -> {error, not_modified};
             412 -> {error, precondition_failed};
-            _ -> decode_error(Resp)
+            _ -> livery_s3_response:decode_error(Resp)
         end
     end.
 
@@ -456,17 +465,19 @@ Fetch object metadata. `Opts` may carry `version_id`, `checksum_mode`,
 """.
 -spec head_object(client(), bucket(), key(), map()) -> {ok, map()} | {error, reason()}.
 head_object(Client, Bucket, Key, Opts) ->
-    Query = version_query(Opts),
+    Query = livery_s3_request:version_query(Opts),
     maybe
         {ok, Sse} ?= livery_s3_sse:customer_headers(Opts),
-        Headers = conditional_headers(Opts) ++ checksum_mode_header(Opts) ++ Sse,
+        Headers =
+            livery_s3_request:conditional_headers(Opts) ++
+                livery_s3_request:checksum_mode_header(Opts) ++ Sse,
         {ok, Resp} ?= request(Client, head, Bucket, Key, Query, Headers, empty, #{}),
         case livery_client:status(Resp) of
-            200 -> {ok, object_meta(Resp)};
+            200 -> {ok, livery_s3_response:object_meta(Resp)};
             304 -> {error, not_modified};
             412 -> {error, precondition_failed};
             404 -> {error, not_found};
-            _ -> decode_error(Resp)
+            _ -> livery_s3_response:decode_error(Resp)
         end
     end.
 
@@ -477,7 +488,7 @@ delete_object(Client, Bucket, Key) ->
 
 -spec delete_object(client(), bucket(), key(), map()) -> ok | {error, reason()}.
 delete_object(Client, Bucket, Key, Opts) ->
-    Query = version_query(Opts),
+    Query = livery_s3_request:version_query(Opts),
     expect_ok(request(Client, delete, Bucket, Key, Query, [], empty, #{})).
 
 -doc "Server-side copy. See `copy_object/6`.".
@@ -500,14 +511,13 @@ copy_object(Client, SrcBucket, SrcKey, DstBucket, DstKey, Opts) ->
         {ok, Sse} ?= livery_s3_sse:write_headers(Opts),
         {ok, SrcSse} ?= livery_s3_sse:copy_source_headers(Opts),
         Headers0 = [
-            {<<"x-amz-copy-source">>, copy_source(SrcBucket, SrcKey, Opts)}
-            | object_write_headers(Opts) ++ Sse ++ SrcSse
+            {<<"x-amz-copy-source">>, livery_s3_request:copy_source(SrcBucket, SrcKey, Opts)}
+            | livery_s3_request:object_write_headers(Opts) ++ Sse ++ SrcSse
         ],
         Headers =
-            replace_directive(<<"x-amz-tagging-directive">>, tagging, Opts) ++
-                replace_directive(<<"x-amz-metadata-directive">>, metadata, Opts) ++ Headers0,
+            livery_s3_request:copy_directive_headers(Opts) ++ Headers0,
         {ok, Resp} ?= request(Client, put, DstBucket, DstKey, [], Headers, empty, #{}),
-        on_result_xml(Resp, <<"CopyObjectResult">>, fun copy_result/2)
+        on_result_xml(Resp, <<"CopyObjectResult">>, fun livery_s3_response:copy_result/2)
     end.
 
 %%====================================================================
@@ -526,8 +536,8 @@ time with the `tagging` option of `put_object/5`.
 """.
 -spec put_object_tagging(client(), bucket(), key(), tags(), map()) -> ok | {error, reason()}.
 put_object_tagging(Client, Bucket, Key, Tags, Opts) ->
-    Body = build_tagging_xml(Tags),
-    Query = [{<<"tagging">>, <<>>} | version_query(Opts)],
+    Body = livery_s3_request:build_tagging_xml(Tags),
+    Query = [{<<"tagging">>, <<>>} | livery_s3_request:version_query(Opts)],
     Headers = [{<<"content-md5">>, base64:encode(crypto:hash(md5, Body))}],
     expect_ok(request(Client, put, Bucket, Key, Query, Headers, {full, Body}, #{})).
 
@@ -539,9 +549,9 @@ get_object_tagging(Client, Bucket, Key) ->
 -doc "Read the tags of an object (or of `version_id`) as `#{Key => Value}`.".
 -spec get_object_tagging(client(), bucket(), key(), map()) -> {ok, tags()} | {error, reason()}.
 get_object_tagging(Client, Bucket, Key, Opts) ->
-    Query = [{<<"tagging">>, <<>>} | version_query(Opts)],
+    Query = [{<<"tagging">>, <<>>} | livery_s3_request:version_query(Opts)],
     case request(Client, get, Bucket, Key, Query, [], empty, #{}) of
-        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, parse_tagging(R)} end);
+        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, livery_s3_response:parse_tagging(R)} end);
         {error, _} = E -> E
     end.
 
@@ -553,7 +563,7 @@ delete_object_tagging(Client, Bucket, Key) ->
 -doc "Remove every tag from an object (or from `version_id`).".
 -spec delete_object_tagging(client(), bucket(), key(), map()) -> ok | {error, reason()}.
 delete_object_tagging(Client, Bucket, Key, Opts) ->
-    Query = [{<<"tagging">>, <<>>} | version_query(Opts)],
+    Query = [{<<"tagging">>, <<>>} | livery_s3_request:version_query(Opts)],
     expect_ok(request(Client, delete, Bucket, Key, Query, [], empty, #{})).
 
 %%====================================================================
@@ -564,7 +574,7 @@ delete_object_tagging(Client, Bucket, Key, Opts) ->
 -spec list_buckets(client()) -> {ok, [map()]} | {error, reason()}.
 list_buckets(Client) ->
     case request(Client, get, undefined, undefined, [], [], empty, #{}) of
-        {ok, Resp} -> on_2xx(Resp, fun parse_list_buckets/1);
+        {ok, Resp} -> on_2xx(Resp, fun livery_s3_response:parse_list_buckets/1);
         {error, _} = E -> E
     end.
 
@@ -580,9 +590,11 @@ S3-compatible stores need no body.
 """.
 -spec create_bucket(client(), bucket(), map()) -> ok | {error, reason()}.
 create_bucket(Client, Bucket, Opts) ->
-    Body = create_bucket_body(Opts),
-    Headers = opt_header(<<"x-amz-acl">>, acl, Opts),
-    expect_ok(request(Client, put, Bucket, undefined, [], Headers, to_body(Body), #{})).
+    Body = livery_s3_request:create_bucket_body(Opts),
+    Headers = livery_s3_request:opt_pair(<<"x-amz-acl">>, acl, Opts),
+    expect_ok(
+        request(Client, put, Bucket, undefined, [], Headers, livery_s3_request:to_body(Body), #{})
+    ).
 
 -doc "Delete an (empty) bucket.".
 -spec delete_bucket(client(), bucket()) -> ok | {error, reason()}.
@@ -597,7 +609,7 @@ head_bucket(Client, Bucket) ->
             case livery_client:status(Resp) of
                 S when S >= 200, S < 300 -> ok;
                 404 -> {error, not_found};
-                _ -> decode_error(Resp)
+                _ -> livery_s3_response:decode_error(Resp)
             end;
         {error, _} = E ->
             E
@@ -608,10 +620,7 @@ head_bucket(Client, Bucket) ->
 get_bucket_location(Client, Bucket) ->
     case request(Client, get, Bucket, undefined, [{<<"location">>, <<>>}], [], empty, #{}) of
         {ok, Resp} ->
-            on_2xx(Resp, fun(R) ->
-                {ok, Tree} = parse_body(R),
-                {ok, location_region(livery_s3_xml:node_text(Tree))}
-            end);
+            on_2xx(Resp, fun(R) -> {ok, livery_s3_response:bucket_location(R)} end);
         {error, _} = E ->
             E
     end.
@@ -632,10 +641,17 @@ as control characters; the result holds the original keys either way.
 """.
 -spec list_objects(client(), bucket(), map()) -> {ok, map()} | {error, reason()}.
 list_objects(Client, Bucket, Opts) ->
-    Query = [{<<"list-type">>, <<"2">>} | list_query(Opts)],
+    Query = [{<<"list-type">>, <<"2">>} | livery_s3_request:list_query(Opts)],
     case request(Client, get, Bucket, undefined, Query, [], empty, #{}) of
-        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, decode_listing(parse_list_objects(R), Opts)} end);
-        {error, _} = E -> E
+        {ok, Resp} ->
+            on_2xx(Resp, fun(R) ->
+                {ok,
+                    livery_s3_response:decode_listing(
+                        livery_s3_response:parse_list_objects(R), Opts
+                    )}
+            end);
+        {error, _} = E ->
+            E
     end.
 
 -doc "List every object, following continuation tokens. See `list_objects/3`.".
@@ -676,10 +692,7 @@ list_all_loop(Client, Bucket, Opts, AccObjects, AccPrefixes) ->
 get_bucket_versioning(Client, Bucket) ->
     case request(Client, get, Bucket, undefined, [{<<"versioning">>, <<>>}], [], empty, #{}) of
         {ok, Resp} ->
-            on_2xx(Resp, fun(R) ->
-                {ok, Tree} = parse_body(R),
-                {ok, versioning_status(livery_s3_xml:text(Tree, <<"Status">>))}
-            end);
+            on_2xx(Resp, fun(R) -> {ok, livery_s3_response:versioning(R)} end);
         {error, _} = E ->
             E
     end.
@@ -687,17 +700,7 @@ get_bucket_versioning(Client, Bucket) ->
 -doc "Enable or suspend versioning on a bucket.".
 -spec put_bucket_versioning(client(), bucket(), enabled | suspended) -> ok | {error, reason()}.
 put_bucket_versioning(Client, Bucket, State) ->
-    Status =
-        case State of
-            enabled -> <<"Enabled">>;
-            suspended -> <<"Suspended">>
-        end,
-    Body = <<
-        ?XML_DECL/binary,
-        "<VersioningConfiguration><Status>",
-        Status/binary,
-        "</Status></VersioningConfiguration>"
-    >>,
+    Body = livery_s3_request:versioning_xml(State),
     Query = [{<<"versioning">>, <<>>}],
     expect_ok(request(Client, put, Bucket, undefined, Query, [], {full, Body}, #{})).
 
@@ -714,10 +717,14 @@ List object versions and delete markers. `Opts`: `prefix`, `delimiter`,
 """.
 -spec list_object_versions(client(), bucket(), map()) -> {ok, map()} | {error, reason()}.
 list_object_versions(Client, Bucket, Opts) ->
-    Query = [{<<"versions">>, <<>>} | versions_query(Opts)],
+    Query = [{<<"versions">>, <<>>} | livery_s3_request:versions_query(Opts)],
     case request(Client, get, Bucket, undefined, Query, [], empty, #{}) of
-        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, decode_listing(parse_versions(R), Opts)} end);
-        {error, _} = E -> E
+        {ok, Resp} ->
+            on_2xx(Resp, fun(R) ->
+                {ok, livery_s3_response:decode_listing(livery_s3_response:parse_versions(R), Opts)}
+            end);
+        {error, _} = E ->
+            E
     end.
 
 %%====================================================================
@@ -744,13 +751,12 @@ SSE-C, pass the same `sse_customer_key` to every `upload_part/7` and
 create_multipart_upload(Client, Bucket, Key, Opts) ->
     maybe
         {ok, Sse} ?= livery_s3_sse:write_headers(Opts),
-        Headers = object_write_headers(Opts) ++ livery_s3_checksum:algorithm_header(Opts) ++ Sse,
+        Headers =
+            livery_s3_request:object_write_headers(Opts) ++
+                livery_s3_checksum:algorithm_header(Opts) ++ Sse,
         Query = [{<<"uploads">>, <<>>}],
         {ok, Resp} ?= request(Client, post, Bucket, Key, Query, Headers, empty, #{}),
-        on_2xx(Resp, fun(R) ->
-            {ok, Tree} = parse_body(R),
-            {ok, livery_s3_xml:text(Tree, <<"UploadId">>)}
-        end)
+        on_2xx(Resp, fun(R) -> {ok, livery_s3_response:upload_id(R)} end)
     end.
 
 -doc "Upload one part (1-based `PartNumber`). See `upload_part/7`.".
@@ -768,17 +774,15 @@ the store echoes one.
 -spec upload_part(client(), bucket(), key(), binary(), pos_integer(), body(), map()) ->
     {ok, map()} | {error, reason()}.
 upload_part(Client, Bucket, Key, UploadId, PartNumber, Body, Opts) ->
-    Body1 = to_body(Body),
+    Body1 = livery_s3_request:to_body(Body),
     Query = [{<<"partNumber">>, integer_to_binary(PartNumber)}, {<<"uploadId">>, UploadId}],
     maybe
-        {ok, Length} ?= length_header(Opts, Body1),
+        {ok, Length} ?= livery_s3_request:length_header(Opts, Body1),
         {ok, Sums} ?= livery_s3_checksum:headers(Opts, Body1),
         {ok, Sse} ?= livery_s3_sse:customer_headers(Opts),
         Headers = Sums ++ Sse ++ Length,
         {ok, Resp} ?= request(Client, put, Bucket, Key, Query, Headers, Body1, #{}),
-        on_2xx(Resp, fun(R) ->
-            {ok, add_checksum(#{etag => unquote(livery_client:header(<<"etag">>, R, <<>>))}, R)}
-        end)
+        on_2xx(Resp, fun(R) -> {ok, livery_s3_response:part_result(R)} end)
     end.
 
 -doc """
@@ -820,11 +824,11 @@ decodes to an S3 error.
     client(), bucket(), key(), binary(), [part()], map()
 ) -> {ok, map()} | {error, reason()}.
 complete_multipart_upload(Client, Bucket, Key, UploadId, Parts, Opts) ->
-    Body = build_complete_xml(Parts),
+    Body = livery_s3_request:build_complete_xml(Parts),
     Query = [{<<"uploadId">>, UploadId}],
     maybe
         {ok, Sse} ?= livery_s3_sse:customer_headers(Opts),
-        Headers = conditional_headers(Opts) ++ Sse,
+        Headers = livery_s3_request:conditional_headers(Opts) ++ Sse,
         {ok, Resp} ?= request(Client, post, Bucket, Key, Query, Headers, {full, Body}, #{}),
         complete_response(Resp, is_conditional_write(Opts))
     end.
@@ -833,11 +837,13 @@ complete_multipart_upload(Client, Bucket, Key, UploadId, Parts, Opts) ->
 complete_response(Resp, Conditional) ->
     case livery_client:status(Resp) of
         S when S >= 200, S < 300 ->
-            on_result_xml(Resp, <<"CompleteMultipartUploadResult">>, fun complete_result/2);
+            on_result_xml(
+                Resp, <<"CompleteMultipartUploadResult">>, fun livery_s3_response:complete_result/2
+            );
         S when Conditional ->
             complete_conflict(S, Resp);
         _ ->
-            decode_error(Resp)
+            livery_s3_response:decode_error(Resp)
     end.
 
 %% The races AWS documents for a conditional CompleteMultipartUpload. Only
@@ -849,15 +855,15 @@ complete_conflict(412, _Resp) ->
 complete_conflict(409, _Resp) ->
     {error, conditional_request_conflict};
 complete_conflict(404, Resp) ->
-    case decode_error(Resp) of
+    case livery_s3_response:decode_error(Resp) of
         {error, {s3, <<"NoSuchUpload">>, _, _}} = E -> E;
         _ -> {error, not_found}
     end;
 complete_conflict(_Status, Resp) ->
-    decode_error(Resp).
+    livery_s3_response:decode_error(Resp).
 
-%% Mirrors opt_header/3, which drops `undefined`: the mappings must key off the
-%% headers actually sent, not off the option being present.
+%% Mirrors livery_s3_request:opt_pair/3, which drops `undefined`: the mappings
+%% must key off the headers actually sent, not off the option being present.
 -spec is_conditional_write(map()) -> boolean().
 is_conditional_write(Opts) ->
     maps:get(if_match, Opts, undefined) =/= undefined orelse
@@ -889,18 +895,15 @@ upload_part_copy(Client, Bucket, Key, UploadId, PartNumber, SrcBucket, SrcKey, O
     maybe
         {ok, Sse} ?= livery_s3_sse:customer_headers(Opts),
         {ok, SrcSse} ?= livery_s3_sse:copy_source_headers(Opts),
-        Headers0 = [
-            {<<"x-amz-copy-source">>, copy_source(SrcBucket, SrcKey, Opts)} | Sse ++ SrcSse
-        ],
         Headers =
-            case maps:get(range, Opts, undefined) of
-                undefined ->
-                    Headers0;
-                {Start, End} ->
-                    [{<<"x-amz-copy-source-range">>, range_value(Start, End)} | Headers0]
-            end,
+            livery_s3_request:copy_range_headers(Opts) ++
+                [
+                    {<<"x-amz-copy-source">>,
+                        livery_s3_request:copy_source(SrcBucket, SrcKey, Opts)}
+                    | Sse ++ SrcSse
+                ],
         {ok, Resp} ?= request(Client, put, Bucket, Key, Query, Headers, empty, #{}),
-        on_result_xml(Resp, <<"CopyPartResult">>, fun copy_part_result/2)
+        on_result_xml(Resp, <<"CopyPartResult">>, fun livery_s3_response:copy_part_result/2)
     end.
 
 -doc "List the parts uploaded so far for a multipart upload. See `list_parts/5`.".
@@ -915,9 +918,9 @@ List uploaded parts. `Opts`: `max_parts`, `part_number_marker`. Result: `parts`
 """.
 -spec list_parts(client(), bucket(), key(), binary(), map()) -> {ok, map()} | {error, reason()}.
 list_parts(Client, Bucket, Key, UploadId, Opts) ->
-    Query = [{<<"uploadId">>, UploadId} | parts_query(Opts)],
+    Query = [{<<"uploadId">>, UploadId} | livery_s3_request:parts_query(Opts)],
     case request(Client, get, Bucket, Key, Query, [], empty, #{}) of
-        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, parse_parts(R)} end);
+        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, livery_s3_response:parse_parts(R)} end);
         {error, _} = E -> E
     end.
 
@@ -935,10 +938,15 @@ Result: `uploads`
 """.
 -spec list_multipart_uploads(client(), bucket(), map()) -> {ok, map()} | {error, reason()}.
 list_multipart_uploads(Client, Bucket, Opts) ->
-    Query = [{<<"uploads">>, <<>>} | uploads_query(Opts)],
+    Query = [{<<"uploads">>, <<>>} | livery_s3_request:uploads_query(Opts)],
     case request(Client, get, Bucket, undefined, Query, [], empty, #{}) of
         {ok, Resp} ->
-            on_2xx(Resp, fun(R) -> {ok, decode_listing(parse_multipart_uploads(R), Opts)} end);
+            on_2xx(Resp, fun(R) ->
+                {ok,
+                    livery_s3_response:decode_listing(
+                        livery_s3_response:parse_multipart_uploads(R), Opts
+                    )}
+            end);
         {error, _} = E ->
             E
     end.
@@ -954,12 +962,12 @@ Delete up to 1000 objects in one request. `Keys` is a list of `Key` binaries or
 -spec delete_objects(client(), bucket(), [key() | {key(), binary()}]) ->
     {ok, map()} | {error, reason()}.
 delete_objects(Client, Bucket, Keys) ->
-    Body = build_delete_xml(Keys),
+    Body = livery_s3_request:build_delete_xml(Keys),
     Headers = [{<<"content-md5">>, base64:encode(crypto:hash(md5, Body))}],
     case
         request(Client, post, Bucket, undefined, [{<<"delete">>, <<>>}], Headers, {full, Body}, #{})
     of
-        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, parse_delete_result(R)} end);
+        {ok, Resp} -> on_2xx(Resp, fun(R) -> {ok, livery_s3_response:parse_delete_result(R)} end);
         {error, _} = E -> E
     end.
 
@@ -986,9 +994,9 @@ request(Client, Method, Bucket, Key, Query, Headers, Body, ReqOpts) ->
 -spec on_2xx(livery_client:response(), fun((livery_client:response()) -> Ret)) ->
     Ret | {error, reason()}.
 on_2xx(Resp, Fun) ->
-    case ok_status(livery_client:status(Resp)) of
+    case livery_s3_response:ok_status(livery_client:status(Resp)) of
         true -> Fun(Resp);
-        false -> decode_error(Resp)
+        false -> livery_s3_response:decode_error(Resp)
     end.
 
 %% Operations whose 2xx body may still carry an <Error> (copy, complete-upload):
@@ -1001,652 +1009,17 @@ on_2xx(Resp, Fun) ->
 )) -> {ok, map()} | {error, reason()}.
 on_result_xml(Resp, Root, Fun) ->
     on_2xx(Resp, fun(R) ->
-        case parse_body(R) of
+        case livery_s3_response:parse_body(R) of
             {ok, {Root, _, _} = Tree} -> {ok, Fun(Tree, R)};
-            _ -> decode_error(R)
+            _ -> livery_s3_response:decode_error(R)
         end
     end).
 
 -spec expect_ok(livery_client:result()) -> ok | {error, reason()}.
 expect_ok({ok, Resp}) ->
-    case ok_status(livery_client:status(Resp)) of
+    case livery_s3_response:ok_status(livery_client:status(Resp)) of
         true -> ok;
-        false -> decode_error(Resp)
+        false -> livery_s3_response:decode_error(Resp)
     end;
 expect_ok({error, _} = E) ->
     E.
-
--spec ok_status(100..599) -> boolean().
-ok_status(S) -> S >= 200 andalso S < 300.
-
--spec decode_error(livery_client:response()) -> {error, reason()}.
-decode_error(Resp) ->
-    Status = livery_client:status(Resp),
-    Body = body_binary(Resp),
-    case Body =/= <<>> andalso livery_s3_xml:parse(Body) of
-        {ok, Tree} ->
-            Code = default(livery_s3_xml:text(Tree, <<"Code">>), integer_to_binary(Status)),
-            Msg = default(livery_s3_xml:text(Tree, <<"Message">>), <<>>),
-            ReqId = livery_s3_xml:text(Tree, <<"RequestId">>),
-            {error, {s3, Code, Msg, #{status => Status, request_id => ReqId}}};
-        _ ->
-            {error, {s3, integer_to_binary(Status), Body, #{status => Status}}}
-    end.
-
--spec body_binary(livery_client:response()) -> binary().
-body_binary(Resp) ->
-    case livery_client:body(Resp) of
-        {full, B} ->
-            B;
-        {stream, Reader} ->
-            case livery_client:read_body(Reader) of
-                {ok, B} -> B;
-                {error, _} -> <<>>
-            end
-    end.
-
--spec parse_body(livery_client:response()) -> {ok, livery_s3_xml:tree()} | {error, term()}.
-parse_body(Resp) ->
-    livery_s3_xml:parse(body_binary(Resp)).
-
-%%====================================================================
-%% Response decoding
-%%====================================================================
-
--spec write_result(livery_client:response()) -> map().
-write_result(Resp) ->
-    add_response_fields(#{etag => unquote(livery_client:header(<<"etag">>, Resp, <<>>))}, Resp).
-
--spec read_result(livery_client:response(), boolean()) -> map().
-read_result(Resp, true) ->
-    (object_meta(Resp))#{body => livery_client:body(Resp)};
-read_result(Resp, false) ->
-    {full, Bin} = livery_client:body(Resp),
-    (object_meta(Resp))#{body => Bin}.
-
--spec object_meta(livery_client:response()) -> map().
-object_meta(Resp) ->
-    Base = #{metadata => meta_from_headers(Resp)},
-    With = [
-        {content_type, <<"content-type">>},
-        {last_modified, <<"last-modified">>}
-    ],
-    M1 = lists:foldl(
-        fun({Field, Header}, Acc) ->
-            case livery_client:header(Header, Resp, undefined) of
-                undefined -> Acc;
-                V -> Acc#{Field => V}
-            end
-        end,
-        Base,
-        With
-    ),
-    M2 =
-        case livery_client:header(<<"content-length">>, Resp, undefined) of
-            undefined -> M1;
-            Len -> M1#{content_length => binary_to_integer(Len)}
-        end,
-    M3 =
-        case livery_client:header(<<"etag">>, Resp, undefined) of
-            undefined -> M2;
-            ETag -> M2#{etag => unquote(ETag)}
-        end,
-    add_response_fields(M3, Resp).
-
-%% Fields every object-level result may carry, read from response headers.
--spec add_response_fields(map(), livery_client:response()) -> map().
-add_response_fields(Map, Resp) ->
-    Sse = livery_s3_sse:from_headers(livery_client:headers(Resp)),
-    maps:merge(add_checksum(add_version(Map, Resp), Resp), Sse).
-
--spec add_checksum(map(), livery_client:response()) -> map().
-add_checksum(Map, Resp) ->
-    case livery_s3_checksum:from_headers(livery_client:headers(Resp)) of
-        Empty when map_size(Empty) =:= 0 -> Map;
-        Sums -> Map#{checksum => Sums}
-    end.
-
--spec add_version(map(), livery_client:response()) -> map().
-add_version(Map, Resp) ->
-    case livery_client:header(<<"x-amz-version-id">>, Resp, undefined) of
-        undefined -> Map;
-        V -> Map#{version_id => V}
-    end.
-
--spec meta_from_headers(livery_client:response()) -> #{binary() => binary()}.
-meta_from_headers(Resp) ->
-    Prefix = <<"x-amz-meta-">>,
-    PL = byte_size(Prefix),
-    lists:foldl(
-        fun({Name, Value}, Acc) ->
-            Lower = string:lowercase(Name),
-            case is_prefix(Prefix, Lower) of
-                true -> Acc#{binary:part(Lower, PL, byte_size(Lower) - PL) => Value};
-                false -> Acc
-            end
-        end,
-        #{},
-        livery_client:headers(Resp)
-    ).
-
--spec parse_list_buckets(livery_client:response()) -> {ok, [map()]} | {error, reason()}.
-parse_list_buckets(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Buckets =
-        case livery_s3_xml:child(Tree, <<"Buckets">>) of
-            undefined ->
-                [];
-            Node ->
-                [
-                    #{
-                        name => livery_s3_xml:text(B, <<"Name">>),
-                        creation_date => livery_s3_xml:text(B, <<"CreationDate">>)
-                    }
-                 || B <- livery_s3_xml:children(Node, <<"Bucket">>)
-                ]
-        end,
-    {ok, Buckets}.
-
--spec parse_list_objects(livery_client:response()) -> map().
-parse_list_objects(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Objects = [
-        #{
-            key => livery_s3_xml:text(N, <<"Key">>),
-            size => to_int(livery_s3_xml:text(N, <<"Size">>)),
-            etag => unquote(default(livery_s3_xml:text(N, <<"ETag">>), <<>>)),
-            last_modified => livery_s3_xml:text(N, <<"LastModified">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"Contents">>)
-    ],
-    Prefixes = [
-        livery_s3_xml:text(N, <<"Prefix">>)
-     || N <- livery_s3_xml:children(Tree, <<"CommonPrefixes">>)
-    ],
-    #{
-        objects => Objects,
-        common_prefixes => Prefixes,
-        is_truncated => to_bool(livery_s3_xml:text(Tree, <<"IsTruncated">>)),
-        next_continuation_token => livery_s3_xml:text(Tree, <<"NextContinuationToken">>)
-    }.
-
--spec parse_versions(livery_client:response()) -> map().
-parse_versions(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Versions = [
-        #{
-            key => livery_s3_xml:text(N, <<"Key">>),
-            version_id => livery_s3_xml:text(N, <<"VersionId">>),
-            is_latest => to_bool(livery_s3_xml:text(N, <<"IsLatest">>)),
-            etag => unquote(default(livery_s3_xml:text(N, <<"ETag">>), <<>>)),
-            size => to_int(livery_s3_xml:text(N, <<"Size">>)),
-            last_modified => livery_s3_xml:text(N, <<"LastModified">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"Version">>)
-    ],
-    DeleteMarkers = [
-        #{
-            key => livery_s3_xml:text(N, <<"Key">>),
-            version_id => livery_s3_xml:text(N, <<"VersionId">>),
-            is_latest => to_bool(livery_s3_xml:text(N, <<"IsLatest">>)),
-            last_modified => livery_s3_xml:text(N, <<"LastModified">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"DeleteMarker">>)
-    ],
-    #{
-        versions => Versions,
-        delete_markers => DeleteMarkers,
-        is_truncated => to_bool(livery_s3_xml:text(Tree, <<"IsTruncated">>)),
-        next_key_marker => livery_s3_xml:text(Tree, <<"NextKeyMarker">>),
-        next_version_id_marker => livery_s3_xml:text(Tree, <<"NextVersionIdMarker">>)
-    }.
-
--spec parse_delete_result(livery_client:response()) -> map().
-parse_delete_result(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Deleted = [
-        add_marker(#{key => livery_s3_xml:text(N, <<"Key">>)}, N)
-     || N <- livery_s3_xml:children(Tree, <<"Deleted">>)
-    ],
-    Errors = [
-        #{
-            key => livery_s3_xml:text(N, <<"Key">>),
-            code => livery_s3_xml:text(N, <<"Code">>),
-            message => livery_s3_xml:text(N, <<"Message">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"Error">>)
-    ],
-    #{deleted => Deleted, errors => Errors}.
-
--spec add_marker(map(), livery_s3_xml:tree()) -> map().
-add_marker(Map, Node) ->
-    case livery_s3_xml:text(Node, <<"VersionId">>) of
-        undefined -> Map;
-        V -> Map#{version_id => V}
-    end.
-
--spec copy_result(livery_s3_xml:tree(), livery_client:response()) -> map().
-copy_result(Tree, Resp) ->
-    add_response_fields(
-        #{etag => unquote(default(livery_s3_xml:text(Tree, <<"ETag">>), <<>>))}, Resp
-    ).
-
--spec complete_result(livery_s3_xml:tree(), livery_client:response()) -> map().
-complete_result(Tree, Resp) ->
-    Base = #{
-        etag => unquote(default(livery_s3_xml:text(Tree, <<"ETag">>), <<>>)),
-        location => livery_s3_xml:text(Tree, <<"Location">>)
-    },
-    add_body_checksum(add_response_fields(Base, Resp), Tree).
-
-%% CompleteMultipartUpload returns the composite checksum in the XML body.
--spec add_body_checksum(map(), livery_s3_xml:tree()) -> map().
-add_body_checksum(Map, Tree) ->
-    Found = [
-        {Alg, V}
-     || {Alg, El} <- [
-            {crc32, <<"ChecksumCRC32">>},
-            {crc32c, <<"ChecksumCRC32C">>},
-            {sha1, <<"ChecksumSHA1">>},
-            {sha256, <<"ChecksumSHA256">>}
-        ],
-        V <- [livery_s3_xml:text(Tree, El)],
-        V =/= undefined
-    ],
-    case Found of
-        [] -> Map;
-        _ -> Map#{checksum => maps:merge(maps:get(checksum, Map, #{}), maps:from_list(Found))}
-    end.
-
--spec copy_part_result(livery_s3_xml:tree(), livery_client:response()) -> map().
-copy_part_result(Tree, _Resp) ->
-    #{etag => unquote(default(livery_s3_xml:text(Tree, <<"ETag">>), <<>>))}.
-
--spec parse_parts(livery_client:response()) -> map().
-parse_parts(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Parts = [
-        #{
-            part_number => to_int(livery_s3_xml:text(N, <<"PartNumber">>)),
-            etag => unquote(default(livery_s3_xml:text(N, <<"ETag">>), <<>>)),
-            size => to_int(livery_s3_xml:text(N, <<"Size">>)),
-            last_modified => livery_s3_xml:text(N, <<"LastModified">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"Part">>)
-    ],
-    #{
-        parts => Parts,
-        is_truncated => to_bool(livery_s3_xml:text(Tree, <<"IsTruncated">>)),
-        next_part_number_marker => livery_s3_xml:text(Tree, <<"NextPartNumberMarker">>)
-    }.
-
--spec parse_multipart_uploads(livery_client:response()) -> map().
-parse_multipart_uploads(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    Uploads = [
-        #{
-            key => livery_s3_xml:text(N, <<"Key">>),
-            upload_id => livery_s3_xml:text(N, <<"UploadId">>),
-            initiated => livery_s3_xml:text(N, <<"Initiated">>)
-        }
-     || N <- livery_s3_xml:children(Tree, <<"Upload">>)
-    ],
-    Prefixes = [
-        livery_s3_xml:text(N, <<"Prefix">>)
-     || N <- livery_s3_xml:children(Tree, <<"CommonPrefixes">>)
-    ],
-    #{
-        uploads => Uploads,
-        common_prefixes => Prefixes,
-        is_truncated => to_bool(livery_s3_xml:text(Tree, <<"IsTruncated">>)),
-        next_key_marker => livery_s3_xml:text(Tree, <<"NextKeyMarker">>),
-        next_upload_id_marker => livery_s3_xml:text(Tree, <<"NextUploadIdMarker">>)
-    }.
-
--spec location_region(binary()) -> binary().
-location_region(<<>>) -> <<"us-east-1">>;
-location_region(Region) -> Region.
-
--spec versioning_status(undefined | binary()) -> enabled | suspended | none.
-versioning_status(<<"Enabled">>) -> enabled;
-versioning_status(<<"Suspended">>) -> suspended;
-versioning_status(_) -> none.
-
-%%====================================================================
-%% Request construction helpers
-%%====================================================================
-
--spec to_body(body() | binary()) -> {full, iodata()} | {stream, fun()}.
-to_body({stream, _} = B) -> B;
-to_body({full, _} = B) -> B;
-to_body(IoData) -> {full, IoData}.
-
--spec object_write_headers(map()) -> [{binary(), binary()}].
-object_write_headers(Opts) ->
-    lists:append([
-        opt_header(<<"content-type">>, content_type, Opts),
-        opt_header(<<"cache-control">>, cache_control, Opts),
-        opt_header(<<"content-disposition">>, content_disposition, Opts),
-        opt_header(<<"content-encoding">>, content_encoding, Opts),
-        opt_header(<<"x-amz-storage-class">>, storage_class, Opts),
-        opt_header(<<"x-amz-acl">>, acl, Opts),
-        tagging_header(Opts),
-        meta_headers(Opts)
-    ]).
-
-%% `tagging => #{K => V}` on a write, sent as a URL-encoded query string.
--spec tagging_header(map()) -> [{binary(), binary()}].
-tagging_header(Opts) ->
-    case maps:get(tagging, Opts, undefined) of
-        undefined ->
-            [];
-        Tags ->
-            Pairs = [
-                <<(livery_s3_uri:encode(K))/binary, "=", (livery_s3_uri:encode(V))/binary>>
-             || {K, V} <- lists:sort(maps:to_list(Tags))
-            ],
-            [{<<"x-amz-tagging">>, iolist_to_binary(lists:join(<<"&">>, Pairs))}]
-    end.
-
-%% A copy keeps the source's metadata/tags unless new ones are supplied.
--spec replace_directive(binary(), atom(), map()) -> [{binary(), binary()}].
-replace_directive(Header, Opt, Opts) ->
-    case maps:is_key(Opt, Opts) of
-        true -> [{Header, <<"REPLACE">>}];
-        false -> []
-    end.
-
--spec checksum_mode_header(map()) -> [{binary(), binary()}].
-checksum_mode_header(Opts) ->
-    case maps:get(checksum_mode, Opts, false) of
-        true -> [{<<"x-amz-checksum-mode">>, <<"ENABLED">>}];
-        false -> []
-    end.
-
--spec opt_header(binary(), atom(), map()) -> [{binary(), binary()}].
-opt_header(Name, Key, Opts) ->
-    case maps:get(Key, Opts, undefined) of
-        undefined -> [];
-        Value -> [{Name, Value}]
-    end.
-
--spec meta_headers(map()) -> [{binary(), binary()}].
-meta_headers(Opts) ->
-    Meta = maps:get(metadata, Opts, #{}),
-    [{<<"x-amz-meta-", K/binary>>, V} || {K, V} <- maps:to_list(Meta)].
-
--spec range_headers(map()) -> [{binary(), binary()}].
-range_headers(Opts) ->
-    case maps:get(range, Opts, undefined) of
-        undefined -> [];
-        {Start, eof} -> [{<<"range">>, <<"bytes=", (integer_to_binary(Start))/binary, "-">>}];
-        {suffix, N} -> [{<<"range">>, <<"bytes=-", (integer_to_binary(N))/binary>>}];
-        {Start, End} -> [{<<"range">>, range_value(Start, End)}]
-    end.
-
--spec range_value(non_neg_integer(), non_neg_integer()) -> binary().
-range_value(Start, End) ->
-    <<"bytes=", (integer_to_binary(Start))/binary, "-", (integer_to_binary(End))/binary>>.
-
--spec version_query(map()) -> [{binary(), binary()}].
-version_query(Opts) ->
-    case maps:get(version_id, Opts, undefined) of
-        undefined -> [];
-        V -> [{<<"versionId">>, V}]
-    end.
-
--spec conditional_headers(map()) -> [{binary(), binary()}].
-conditional_headers(Opts) ->
-    lists:append([
-        opt_header(<<"if-match">>, if_match, Opts),
-        opt_header(<<"if-none-match">>, if_none_match, Opts),
-        opt_header(<<"if-modified-since">>, if_modified_since, Opts),
-        opt_header(<<"if-unmodified-since">>, if_unmodified_since, Opts)
-    ]).
-
--spec response_query(map()) -> [{binary(), binary()}].
-response_query(Opts) ->
-    lists:append([
-        opt_query(<<"response-content-type">>, response_content_type, Opts),
-        opt_query(<<"response-content-disposition">>, response_content_disposition, Opts),
-        opt_query(<<"response-cache-control">>, response_cache_control, Opts),
-        opt_query(<<"response-content-encoding">>, response_content_encoding, Opts),
-        opt_query(<<"response-content-language">>, response_content_language, Opts),
-        opt_query(<<"response-expires">>, response_expires, Opts)
-    ]).
-
-%% A streamed body is sent with the length the caller declares. S3 stores that
-%% follow AWS refuse an upload without Content-Length, so a stream without one
-%% is refused here, before anything is sent. A full body's length is known and
-%% set by the transport.
--spec length_header(map(), {full, iodata()} | {stream, fun()}) ->
-    {ok, [{binary(), binary()}]} | {error, term()}.
-length_header(Opts, {stream, _}) ->
-    case maps:get(content_length, Opts, undefined) of
-        N when is_integer(N), N >= 0 -> {ok, [{<<"content-length">>, integer_to_binary(N)}]};
-        undefined -> {error, content_length_required};
-        Other -> {error, {invalid_content_length, Other}}
-    end;
-length_header(_Opts, {full, _}) ->
-    {ok, []}.
-
--spec md5_headers(map(), {full, iodata()} | {stream, fun()}) -> [{binary(), binary()}].
-md5_headers(Opts, {full, Data}) ->
-    case maps:get(content_md5, Opts, false) of
-        true -> [{<<"content-md5">>, base64:encode(crypto:hash(md5, Data))}];
-        _ -> []
-    end;
-md5_headers(_Opts, _Body) ->
-    [].
-
--spec copy_source(bucket(), key(), map()) -> binary().
-copy_source(SrcBucket, SrcKey, Opts) ->
-    Base = <<"/", SrcBucket/binary, "/", (livery_s3_uri:encode_path(SrcKey))/binary>>,
-    case maps:get(version_id, Opts, undefined) of
-        undefined -> Base;
-        V -> <<Base/binary, "?versionId=", V/binary>>
-    end.
-
--spec uploads_query(map()) -> [{binary(), binary()}].
-uploads_query(Opts) ->
-    lists:append([
-        opt_query(<<"prefix">>, prefix, Opts),
-        opt_query(<<"delimiter">>, delimiter, Opts),
-        opt_query(<<"key-marker">>, key_marker, Opts),
-        opt_query(<<"upload-id-marker">>, upload_id_marker, Opts),
-        int_query(<<"max-uploads">>, max_uploads, Opts),
-        encoding_query(Opts)
-    ]).
-
--spec parts_query(map()) -> [{binary(), binary()}].
-parts_query(Opts) ->
-    lists:append([
-        int_query(<<"max-parts">>, max_parts, Opts),
-        int_query(<<"part-number-marker">>, part_number_marker, Opts)
-    ]).
-
--spec list_query(map()) -> [{binary(), binary()}].
-list_query(Opts) ->
-    lists:append([
-        opt_query(<<"prefix">>, prefix, Opts),
-        opt_query(<<"delimiter">>, delimiter, Opts),
-        opt_query(<<"start-after">>, start_after, Opts),
-        opt_query(<<"continuation-token">>, continuation_token, Opts),
-        int_query(<<"max-keys">>, max_keys, Opts),
-        encoding_query(Opts)
-    ]).
-
--spec versions_query(map()) -> [{binary(), binary()}].
-versions_query(Opts) ->
-    lists:append([
-        opt_query(<<"prefix">>, prefix, Opts),
-        opt_query(<<"delimiter">>, delimiter, Opts),
-        opt_query(<<"key-marker">>, key_marker, Opts),
-        opt_query(<<"version-id-marker">>, version_id_marker, Opts),
-        int_query(<<"max-keys">>, max_keys, Opts),
-        encoding_query(Opts)
-    ]).
-
--spec encoding_query(map()) -> [{binary(), binary()}].
-encoding_query(Opts) ->
-    case maps:get(encoding_type, Opts, undefined) of
-        undefined -> [];
-        url -> [{<<"encoding-type">>, <<"url">>}]
-    end.
-
-%% Under `encoding_type => url` the store returns keys URL-encoded; give the
-%% caller the original keys.
--spec decode_listing(map(), map()) -> map().
-decode_listing(Result, #{encoding_type := url}) ->
-    Dec = fun livery_s3_uri:decode/1,
-    DecKey = fun(M) -> maps:update_with(key, fun decode_opt/1, M) end,
-    maps:map(
-        fun
-            (List, Items) when
-                List =:= objects; List =:= versions; List =:= delete_markers; List =:= uploads
-            ->
-                [DecKey(I) || I <- Items];
-            (common_prefixes, Ps) ->
-                [Dec(P) || P <- Ps];
-            (next_key_marker, M) ->
-                decode_opt(M);
-            (_, V) ->
-                V
-        end,
-        Result
-    );
-decode_listing(Result, _Opts) ->
-    Result.
-
--spec decode_opt(undefined | binary()) -> undefined | binary().
-decode_opt(undefined) -> undefined;
-decode_opt(B) -> livery_s3_uri:decode(B).
-
--spec opt_query(binary(), atom(), map()) -> [{binary(), binary()}].
-opt_query(Name, Key, Opts) ->
-    case maps:get(Key, Opts, undefined) of
-        undefined -> [];
-        Value -> [{Name, Value}]
-    end.
-
--spec int_query(binary(), atom(), map()) -> [{binary(), binary()}].
-int_query(Name, Key, Opts) ->
-    case maps:get(Key, Opts, undefined) of
-        undefined -> [];
-        N -> [{Name, integer_to_binary(N)}]
-    end.
-
--spec create_bucket_body(map()) -> binary().
-create_bucket_body(Opts) ->
-    case maps:get(location_constraint, Opts, undefined) of
-        undefined ->
-            <<>>;
-        Region ->
-            <<
-                ?XML_DECL/binary,
-                "<CreateBucketConfiguration><LocationConstraint>",
-                Region/binary,
-                "</LocationConstraint></CreateBucketConfiguration>"
-            >>
-    end.
-
--spec build_delete_xml([key() | {key(), binary()}]) -> binary().
-build_delete_xml(Keys) ->
-    Objects = <<<<(delete_object_xml(K))/binary>> || K <- Keys>>,
-    <<?XML_DECL/binary, "<Delete>", Objects/binary, "<Quiet>false</Quiet></Delete>">>.
-
--spec delete_object_xml(key() | {key(), binary()}) -> binary().
-delete_object_xml({Key, VersionId}) ->
-    <<
-        "<Object><Key>",
-        (xml_escape(Key))/binary,
-        "</Key><VersionId>",
-        (xml_escape(VersionId))/binary,
-        "</VersionId></Object>"
-    >>;
-delete_object_xml(Key) when is_binary(Key) ->
-    <<"<Object><Key>", (xml_escape(Key))/binary, "</Key></Object>">>.
-
--spec build_tagging_xml(tags()) -> binary().
-build_tagging_xml(Tags) ->
-    Items = <<
-        <<"<Tag><Key>", (xml_escape(K))/binary, "</Key><Value>", (xml_escape(V))/binary,
-            "</Value></Tag>">>
-     || {K, V} <- lists:sort(maps:to_list(Tags))
-    >>,
-    <<?XML_DECL/binary, "<Tagging><TagSet>", Items/binary, "</TagSet></Tagging>">>.
-
--spec parse_tagging(livery_client:response()) -> tags().
-parse_tagging(Resp) ->
-    {ok, Tree} = parse_body(Resp),
-    TagSet = default(livery_s3_xml:child(Tree, <<"TagSet">>), {<<"TagSet">>, [], []}),
-    maps:from_list([
-        {livery_s3_xml:text(T, <<"Key">>), default(livery_s3_xml:text(T, <<"Value">>), <<>>)}
-     || T <- livery_s3_xml:children(TagSet, <<"Tag">>)
-    ]).
-
--spec build_complete_xml([part()]) -> binary().
-build_complete_xml(Parts) ->
-    Items = <<<<(part_xml(P))/binary>> || P <- Parts>>,
-    <<?XML_DECL/binary, "<CompleteMultipartUpload>", Items/binary, "</CompleteMultipartUpload>">>.
-
--spec part_xml(part()) -> binary().
-part_xml({Num, ETag}) ->
-    part_xml({Num, ETag, #{}});
-part_xml({Num, ETag, Checksums}) ->
-    <<
-        "<Part><PartNumber>",
-        (integer_to_binary(Num))/binary,
-        "</PartNumber><ETag>",
-        (ensure_quoted(ETag))/binary,
-        "</ETag>",
-        (livery_s3_checksum:part_xml(Checksums))/binary,
-        "</Part>"
-    >>.
-
-%%====================================================================
-%% Small utilities
-%%====================================================================
-
--spec unquote(binary()) -> binary().
-unquote(<<$", Rest/binary>>) when byte_size(Rest) >= 1 ->
-    N = byte_size(Rest) - 1,
-    case Rest of
-        <<Inner:N/binary, $">> -> Inner;
-        _ -> <<$", Rest/binary>>
-    end;
-unquote(B) ->
-    B.
-
--spec ensure_quoted(binary()) -> binary().
-ensure_quoted(<<$", _/binary>> = B) -> B;
-ensure_quoted(B) -> <<$", B/binary, $">>.
-
--spec default(undefined | T, T) -> T.
-default(undefined, D) -> D;
-default(V, _) -> V.
-
--spec to_int(undefined | binary()) -> undefined | integer().
-to_int(undefined) -> undefined;
-to_int(B) -> binary_to_integer(B).
-
--spec to_bool(undefined | binary()) -> boolean().
-to_bool(<<"true">>) -> true;
-to_bool(_) -> false.
-
--spec is_prefix(binary(), binary()) -> boolean().
-is_prefix(Prefix, Bin) ->
-    PL = byte_size(Prefix),
-    byte_size(Bin) >= PL andalso binary:part(Bin, 0, PL) =:= Prefix.
-
--spec xml_escape(binary()) -> binary().
-xml_escape(B) ->
-    <<<<(escape_char(C))/binary>> || <<C>> <= B>>.
-
--spec escape_char(byte()) -> binary().
-escape_char($&) -> <<"&amp;">>;
-escape_char($<) -> <<"&lt;">>;
-escape_char($>) -> <<"&gt;">>;
-escape_char($") -> <<"&quot;">>;
-escape_char($') -> <<"&apos;">>;
-escape_char(C) -> <<C>>.

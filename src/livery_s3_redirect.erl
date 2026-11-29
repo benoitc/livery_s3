@@ -12,7 +12,10 @@ different host). The correct region is also echoed in the `x-amz-bucket-region`
 header. This layer detects those, rewrites the request (signing region and/or
 host) and retries once, so the inner signing layer re-signs for the new target.
 
-It is placed above the retry layer and below signing. Single-region
+It sits outside the retry layer, so retries happen within each attempt and a
+redirect is followed once per call, and signing stays innermost, so the
+rewritten request is signed again. A custom `stack` passed to `livery_s3:new/1`
+replaces this layer too; add it back if you want redirects followed. Single-region
 S3-compatible stores never emit these responses, so the layer is a no-op there.
 Host rewriting follows AWS's virtual-hosted `<Endpoint>` and keeps the path, so
 it targets virtual-hosted addressing (the AWS default). Streamed response bodies

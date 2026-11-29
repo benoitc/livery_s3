@@ -4,7 +4,7 @@
 -moduledoc """
 AWS Signature Version 4 for S3, as a `livery_client` layer.
 
-Used two ways:
+Used three ways:
 
 * As the innermost client layer (`call/3`): it derives the payload hash, sets
   `host`/`x-amz-date`/`x-amz-content-sha256` (and `x-amz-security-token` when a

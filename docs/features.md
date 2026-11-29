@@ -5,8 +5,9 @@ returns `{ok, _}` / `ok` or `{error, Reason}`. S3 error bodies decode to
 `{error, {s3, Code, Message, #{status => S, request_id => RId}}}`.
 
 The Erlang examples below assume a client `C` built once with `livery_s3:new/1`
-(endpoint, region, credentials, addressing); see the Overview for construction
-and options.
+(endpoint, region, credentials, addressing). The `new/1` documentation lists
+every option, and [How it works](how-it-works.md) explains what the client does
+with them.
 
 ## Objects (CRUD)
 
@@ -455,8 +456,8 @@ last:
 ## Resilience
 
 Built on `livery_client` layers, composed outermost to innermost as
-`[concurrency, circuit_breaker, retry, balance, signing]`. Configure via
-`new/1`:
+`[concurrency, circuit_breaker, redirect, retry, balance, signing]`; redirect,
+retry and signing are on by default. Configure via `new/1`:
 
 - `retry` (default **on**) - `true`, `false`, or an options map merged over the
   S3 defaults `#{max => 3, backoff => {200, 2.0}, statuses => [429,500,502,503,504]}`.
@@ -494,6 +495,10 @@ C = livery_s3:new(#{
     endpoints       => [<<"https://gw1.example">>, <<"https://gw2.example">>]
 }).
 ```
+
+`stack => Layers` replaces every layer above signing, region redirects
+included; add `{livery_s3_redirect, #{max => 1}}` to your stack to keep
+following them.
 
 Caveats: `circuit_breaker` and `endpoints`/`balance` are ETS-backed and require
 the `livery` application to be started (`application:ensure_all_started(livery_s3)`);
@@ -586,5 +591,14 @@ C = livery_s3:new(#{endpoint => E, region => R, credentials => default,
 
 ## Not in scope (yet)
 
-ACL/policy/CORS/lifecycle subresources, bucket tagging, object lock, and
-SigV2.
+These parts of S3 are not implemented:
+
+- Objects: ACL get and set, `GetObjectAttributes`, Object Lock (legal hold and
+  retention), and Glacier `RestoreObject`.
+- Bucket configuration: lifecycle, policy, CORS, tagging, ACL, default
+  encryption, public access block, and the website, logging, notification,
+  replication, request-payment, accelerate and object-lock configurations.
+- Convenience: a helper that uploads a large file or stream as multipart.
+- Credentials: SSO, `credential_process`, assume-role outside web identity,
+  and the ECS relative-URI provider.
+- Signing: SigV2.

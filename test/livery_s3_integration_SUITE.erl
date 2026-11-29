@@ -1,11 +1,15 @@
--module(livery_s3_garage_SUITE).
+-module(livery_s3_integration_SUITE).
 -moduledoc """
-Integration suite against a real Garage S3 endpoint.
+Integration suite against a real S3-compatible store: Garage or RustFS.
 
-Bring Garage up with `test/docker/garage-up.sh` (or `make test`). The suite reads
+`make test` brings Garage up in Docker and runs the suite against it, `make
+test-rustfs` does the same with RustFS. The suite reads
 `LIVERY_S3_ENDPOINT`/`_REGION`/`_ACCESS_KEY`/`_SECRET_KEY`/`_BUCKET` from the
-environment, falling back to the local Garage defaults. If the endpoint is
-unreachable the whole suite skips, so a machine without Docker is not a failure.
+environment, falling back to the local Garage defaults, and
+`LIVERY_S3_BACKEND` (`garage` or `rustfs`) selects the capability table at the
+end of this file: a test for a feature the store lacks is skipped, not passed.
+If the endpoint is unreachable the whole suite skips, so a machine without
+Docker is not a failure.
 """.
 
 -include_lib("common_test/include/ct.hrl").

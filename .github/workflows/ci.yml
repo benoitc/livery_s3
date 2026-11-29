@@ -156,7 +156,7 @@ jobs:
       - name: Start ${{ matrix.store }}
         run: ./test/docker/${{ matrix.store }}-up.sh
       - name: Common Test
-        run: rebar3 ct --suite test/livery_s3_garage_SUITE
+        run: rebar3 ct --suite test/livery_s3_integration_SUITE
         env:
           LIVERY_S3_BACKEND: ${{ matrix.store }}
           LIVERY_S3_PUBLIC_BUCKET: ${{ matrix.store == 'rustfs' && 'livery-s3-public' || '' }}

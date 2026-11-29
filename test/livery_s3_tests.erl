@@ -975,6 +975,46 @@ stack_builders_test() ->
         Variants
     ).
 
+%% The layer order is documented in the new/1 doc and docs/how-it-works.md.
+stack_order_test() ->
+    Base = #{
+        endpoint => <<"https://s3.example.com">>,
+        region => <<"us-east-1">>,
+        access_key_id => <<"AK">>,
+        secret_access_key => <<"SK">>,
+        adapter => livery_s3_fake_adapter,
+        adapter_opts => #{response => resp(200, [], <<>>)}
+    },
+    ?assertEqual(
+        [livery_s3_redirect, livery_client_retry, livery_s3_sigv4],
+        stack_modules(livery_s3:new(Base))
+    ),
+    All = Base#{
+        circuit_breaker => true,
+        concurrency => 4,
+        endpoints => [<<"http://a">>, <<"http://b">>]
+    },
+    ?assertEqual(
+        [
+            livery_client_concurrency,
+            livery_client_circuit,
+            livery_s3_redirect,
+            livery_client_retry,
+            livery_client_balance,
+            livery_s3_sigv4
+        ],
+        stack_modules(livery_s3:new(All))
+    ),
+    %% A custom stack replaces every builder, redirects included.
+    Custom = Base#{stack => [livery_client:retry(#{max => 1})]},
+    ?assertEqual([livery_client_retry, livery_s3_sigv4], stack_modules(livery_s3:new(Custom))).
+
+%% livery_s3:client() is the #s3_client{} record; its third element is the
+%% livery_client value, a map that holds the layer stack.
+stack_modules(Client) ->
+    #{stack := Stack} = element(3, Client),
+    [Module || {Module, _} <- Stack].
+
 concurrency_test() ->
     C = client_with(
         #{retry => false, concurrency => 1},
