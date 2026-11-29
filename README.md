@@ -148,7 +148,7 @@ or manually:
 
 ```
 ./test/docker/garage-up.sh
-rebar3 ct --suite test/livery_s3_garage_SUITE
+rebar3 ct --suite test/livery_s3_integration_SUITE
 ./test/docker/garage-down.sh
 ```
 
@@ -162,10 +162,17 @@ Full offline gate (compile, xref, dialyzer, lint, fmt, eunit):
 make check
 ```
 
-## Documentation
+## Where to go next
 
-API docs are generated with ex_doc; [docs/features.md](docs/features.md) lists
-every capability and the function behind it.
+- [docs/features.md](docs/features.md): every operation and option, with
+  examples.
+- [docs/how-it-works.md](docs/how-it-works.md): the layer stack, the path of a
+  request, errors and credentials. Read it when a request does not behave as
+  you expect.
+- [CONTRIBUTING.md](CONTRIBUTING.md): where each part lives and how to test a
+  change.
+
+The API reference is generated with ex_doc:
 
 ```
 rebar3 ex_doc      # writes HTML to doc/

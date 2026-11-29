@@ -7,7 +7,7 @@
 #
 #   LIVERY_S3_BACKEND=rustfs LIVERY_S3_ENDPOINT=http://127.0.0.1:9000 \
 #     LIVERY_S3_REGION=us-east-1 LIVERY_S3_ACCESS_KEY=rustfsadmin \
-#     LIVERY_S3_SECRET_KEY=rustfsadmin rebar3 ct --suite test/livery_s3_garage_SUITE
+#     LIVERY_S3_SECRET_KEY=rustfsadmin rebar3 ct --suite test/livery_s3_integration_SUITE
 set -euo pipefail
 
 NAME=livery-s3-rustfs
