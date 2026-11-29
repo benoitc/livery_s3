@@ -1499,7 +1499,7 @@ encoding_query(Opts) ->
 -spec decode_listing(map(), map()) -> map().
 decode_listing(Result, #{encoding_type := url}) ->
     Dec = fun livery_s3_uri:decode/1,
-    DecKey = fun(M) -> maps:update_with(key, fun(K) -> decode_opt(K) end, M) end,
+    DecKey = fun(M) -> maps:update_with(key, fun decode_opt/1, M) end,
     maps:map(
         fun
             (List, Items) when
