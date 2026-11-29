@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## 0.3.5 - 2026-11-29
+
+### Changed
+- Requires `livery` 0.15.0 or later (`~> 0.15`) and `hackney` 4.12.4 or later
+  (`~> 4.12.4`). With hackney 4.12.4, a request to an HTTPS endpoint no longer
+  fails when the TLS handshake of a new pooled connection takes longer than the
+  pool's keepalive timeout.
+- The code that builds S3 requests and decodes their responses is split out of
+  the main module. Nothing changes for callers.
+- The API reference lists every module in a group. Credential providers and
+  checksums now appear with the public API.
+
+### Fixed
+- The documentation gave the client's layer order without the region-redirect
+  layer, and did not say that passing your own `stack` turns region redirects
+  off. Both are now documented, and a test keeps the order as documented.
+
+### Added
+- A "How it works" guide: the layer stack, the path of a request, where each
+  error comes from, and how credentials are resolved.
+- A contributing guide: where each part of the code lives, which test covers
+  it, and how to add an operation, an option, a credential provider or a store.
+- The Erlang examples in the documentation are checked by the test suite: each
+  must parse and call functions that exist.
+
+### Removed
+- `TODO.md`. Its open items are now the "Not in scope (yet)" section of the
+  features page.
+
 ## 0.3.4 - 2026-11-18
 
 ### Changed
