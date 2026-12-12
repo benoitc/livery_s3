@@ -8,7 +8,6 @@
         stdlib,
         crypto,
         xmerl,
-        hackney,
         livery
     ]},
     {env, []},
