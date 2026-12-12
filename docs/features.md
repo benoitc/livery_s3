@@ -504,8 +504,8 @@ Caveats: `circuit_breaker` and `endpoints`/`balance` are ETS-backed and require
 the `livery` application to be started (`application:ensure_all_started(livery_s3)`);
 `retry` and `concurrency` need nothing. There is no overall hard-deadline layer
 by default (the spawn-based `livery_client:timeout/1` would break streamed
-downloads); the `timeout` option bounds each receive via hackney `recv_timeout`,
-so total wall-clock grows with retries.
+downloads); the `timeout` option bounds each receive (the default hackney adapter applies
+it as `recv_timeout`), so total wall-clock grows with retries.
 
 ## Credentials
 

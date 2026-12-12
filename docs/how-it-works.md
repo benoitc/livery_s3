@@ -28,7 +28,7 @@ balance           optional  `endpoints => [...]`; picks a healthy endpoint
 signing           always    AWS Signature V4 (livery_s3_sigv4)
   |
   v
-transport (hackney)
+adapter           livery_client_hackney by default (`adapter` option)
 ```
 
 The order matters:
@@ -38,6 +38,12 @@ The order matters:
 - Retry sits outside balance, so a retried request can land on another endpoint.
 - Signing is innermost, so every attempt, retried or redirected, is signed again
   with a fresh `x-amz-date`.
+
+Below the stack, the adapter sends the request. By default it is livery's
+hackney adapter. hackney is not a dependency of livery_s3: it comes with
+livery, which starts it. You tune it with `adapter_opts => #{hackney => Opts}`
+(pools, TLS), or replace it with the `adapter` option. The `timeout` option
+travels with each request; the hackney adapter applies it as `recv_timeout`.
 
 `circuit_breaker` and `endpoints` keep state in ETS and need the `livery`
 application started; `application:ensure_all_started(livery_s3)` starts it.
