@@ -92,7 +92,8 @@ or `rustfs`).
 - Do not add `livery_client:timeout/1` to a stack used for streamed
   downloads: it runs the request in a worker that exits and tears the
   connection down, so the stream reader gets `{error, closed}`. Use
-  the `timeout` option (hackney `recv_timeout`) instead.
+  the `timeout` option instead (the default hackney adapter applies
+  it as `recv_timeout`).
 - Erlang code blocks in `README.md`, `CONTRIBUTING.md` and `docs/*.md`
   are checked by `livery_s3_docs_tests`: they must parse, and every
   `livery_s3*` or `livery_client` call must name an exported function.

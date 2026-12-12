@@ -35,6 +35,12 @@ eight parameters (section 10), as decided for 0.3.5.
 Recommendation for 0.3.6: nothing blocks the release. Both findings are a
 sentence each and can go in with it or later.
 
+Fixed in 0.3.6, as the maintainer asked: the diagram in
+`docs/how-it-works.md` ends with the adapter, and a paragraph below it says
+where hackney comes from and how to tune or replace it. The `new/1` doc,
+`docs/features.md` and `AGENTS.md` say the default hackney adapter applies
+`timeout` as `recv_timeout`; `new/1` shows `adapter_opts => #{hackney => ...}`.
+
 ## Fixed in 0.3.5
 
 The maintainer asked for every finding to be fixed before the release. The

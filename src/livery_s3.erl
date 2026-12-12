@@ -121,8 +121,9 @@ Build a client. Options:
   `{error, {credentials, anonymous}}`.
 * `region` - default `<<"us-east-1">>`.
 * `addressing` - `path` (default) or `virtual` (`bucket.host`).
-* `timeout` - per-request timeout in ms (default 30000), applied by the
-  transport (hackney `recv_timeout`).
+* `timeout` - per-request timeout in ms (default 30000), passed to the
+  adapter with each request. The default hackney adapter applies it as
+  `recv_timeout`; a custom `adapter` decides what to do with it.
 * `request_payer => requester` - accept the request charges of a Requester
   Pays bucket (`x-amz-request-payer`); also added to presigned URLs.
 * `expected_bucket_owner => AccountId` - make AWS reject a request when the
@@ -157,7 +158,9 @@ redirect, retry and signing are on by default):
   stack to keep following them. Signing is still appended innermost. The
   spawn-based `livery_client:timeout/1` layer is incompatible with streamed
   downloads, so it is never added by default.
-* `adapter`, `adapter_opts` - forwarded to `livery_client:new/1`.
+* `adapter`, `adapter_opts` - forwarded to `livery_client:new/1`. The default
+  adapter is livery's `livery_client_hackney`; tune hackney (pools, TLS) with
+  `adapter_opts => #{hackney => HackneyOpts}`.
 """.
 -spec new(map()) -> client().
 new(Opts) ->
