@@ -4,6 +4,37 @@ Review of `main` at b262216 (after 0.3.4, with #9 and #10 merged), made
 on 2026-11-29 before 0.3.5. It is the first review of livery_s3; the next
 one updates this file. Nothing in `src/` or `test/` was changed.
 
+## Update of 2026-12-12, before 0.3.6
+
+Review of `main` at 1060d21. Since 0.3.5, only the dependencies changed:
+livery is pinned to 0.16.x (`~> 0.16.0`), and hackney is no longer a direct
+dependency. livery requires and starts hackney, and livery_s3 never calls it
+directly; it only selects livery's hackney adapter and passes hackney options
+through it. Our own pin had to be raised in lockstep every time livery moved
+hackney's minor version.
+
+Re-measured: every module has the size given in "Fixed in 0.3.5" and
+section 9 (`livery_s3` 1,025 lines and 48 exports, `livery_s3_request` 360,
+`livery_s3_response` 439, the others unchanged). No pull request is open. The
+docs name no dependency version, so none went stale.
+
+New findings, none blocking:
+
+- `docs/how-it-works.md` ends the layer diagram with "transport (hackney)".
+  Now that hackney is not a dependency of livery_s3, say where it comes
+  from: livery's `livery_client_hackney` adapter, which you replace with the
+  `adapter` option. Primary problem: documentation.
+- The `timeout` option is described as hackney `recv_timeout` in
+  `livery_s3:new/1`, `docs/features.md` and `AGENTS.md`. That stays true
+  only with the default adapter; a custom `adapter` may ignore it. Worth one
+  sentence where the option is documented. Primary problem: documentation.
+
+Still open from the first review: `livery_s3_sigv4:presigned_url/8` keeps its
+eight parameters (section 10), as decided for 0.3.5.
+
+Recommendation for 0.3.6: nothing blocks the release. Both findings are a
+sentence each and can go in with it or later.
+
 ## Fixed in 0.3.5
 
 The maintainer asked for every finding to be fixed before the release. The
