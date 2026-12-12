@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## 0.3.6 - 2026-12-12
+
+### Changed
+- Requires `livery` 0.16 (`~> 0.16.0`). hackney is no longer a direct
+  dependency: it comes with livery, so livery_s3 no longer has to be updated
+  each time livery moves to a newer hackney. With hackney 4.13, a 204 or 304
+  response no longer closes its pooled connection.
+
+### Fixed
+- The documentation said the `timeout` option is hackney's `recv_timeout`
+  without saying this only holds for the default adapter, and did not say where
+  hackney comes from or how to tune it. Both are now documented.
+
 ## 0.3.5 - 2026-11-29
 
 ### Changed
